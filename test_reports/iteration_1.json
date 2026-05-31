@@ -1,0 +1,38 @@
+{
+  "summary": "Backend regression tests for DocChat admin-universal access, KB visibility/assignment, share-link welcome_message, chat kb_ids plumbing, and documents file_type=='web' filtering. 16/18 tests pass. The 2 failing tests both fail because Qdrant client tries to talk to remote host 'qdrant' (DNS unknown) instead of running in embedded mode — root cause identified in code.",
+  "backend_issues": {
+    "critical": [
+      {
+        "endpoint": "POST /api/v2/chat (when kb_ids provided)",
+        "issue": "Returns 500 Internal Server Error. Root cause: services/qdrant/client.py line 46 calls `config_service.get_setting('qdrant_host', 'qdrant')` — the inline default 'qdrant' (server hostname) shadows config_service.DEFAULT_SETTINGS['qdrant_host'] ('/app/backend/uploads/qdrant_local'). Since DB has no override and env QDRANT_HOST is unset, the client tries to reach hostname 'qdrant' which raises ResponseHandlingException: [Errno -2] Name or service not known. Fix: change client.py line 46 to `await config_service.get_setting('qdrant_host')` (drop the 'qdrant' fallback so DEFAULT_SETTINGS embedded path wins) OR seed `qdrant_host` in the settings DB. This blocks problem-statement item #2 (KB retrieval fix) end-to-end even though the kb_ids plumbing through chat→rag.retrieve→hybrid_search is wired correctly.",
+        "priority": "HIGH"
+      }
+    ],
+    "minor": []
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_admin_universal_kb.py",
+    "/app/test_reports/pytest/admin_universal_kb.xml"
+  ],
+  "action_items": [
+    "Fix Qdrant client default in /app/backend/services/qdrant/client.py line 46 — remove inline 'qdrant' fallback so the embedded-mode default from config_service.DEFAULT_SETTINGS takes effect, OR set qdrant_host in settings to '/app/backend/uploads/qdrant_local'. After fix, re-run TestChatKBIds suite — kb_ids plumbing itself is verified correct; only the Qdrant connection layer fails.",
+    "Note: auth response uses `access_token` not `token`. Frontend / docs should reference `access_token` consistently."
+  ],
+  "critical_code_review_comments": [
+    "services/qdrant/client.py line 46: hardcoded default 'qdrant' silently overrides DEFAULT_SETTINGS embedded path — this is a footgun for fresh installs/preview envs. Prefer get_setting('qdrant_host') without a fallback so the centralized default is honored.",
+    "Mismatch between login response field name `access_token` (backend) and the request_review docs referencing `token`. Either alias or document clearly.",
+    "Chat 500 errors do not surface a JSON `detail` to the caller — wrap retrieve() in try/except so an unreachable Qdrant degrades to 503 with a meaningful message instead of 500 (services/qdrant/client.py has a health_check helper that is not used by the chat endpoint).",
+    "session_id returned by /api/v2/chat is good, but there is no public GET /api/v2/sessions/{id} endpoint to inspect scope_kb_ids persistence (test had to skip that verification). Consider exposing one or returning scope_kb_ids in the chat response for verifiability."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_admin_universal_kb.py (new)"
+  ],
+  "success_rate": {"backend": "89% (16/18)", "frontend": "n/a (skipped per request)"},
+  "test_credentials": "admin@docchat.com / Admin@123 (role=admin) and editor@docchat.com / Editor@123 (role=editor) — both work; /app/memory/test_credentials.md matches.",
+  "seed_data_creation": "Tests create KBs named TEST_KB_* and TEST_KB_DEL_*. One TEST_KB_* per run remains (not cleaned) because subsequent tests reference it; admin can clean by deleting TEST_KB_* via /api/v2/kb. A TEST admin share-link is also created each run.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Backend tests in /app/backend/tests/test_admin_universal_kb.py cover auth, KB RBAC, share-link welcome_message, admin universal access for share-links/widgets with editor-owned KBs, and documents 'web' filter. All pass except the 2 chat-with-kb_ids tests blocked by Qdrant DNS failure (see action_items). Login returns `access_token`, not `token`. Suggested verification flow after fix: re-run pytest backend/tests/test_admin_universal_kb.py -v.",
+  "rca of the issue": "Symptom: POST /api/v2/chat with kb_ids -> HTTP 500. Reproduction: login as admin, create a KB (or use any KB id), POST /api/v2/chat {'query':'hi','kb_ids':[<id>],'stream':false}. Backend logs show: qdrant_client.http.exceptions.ResponseHandlingException: [Errno -2] Name or service not known coming from AsyncQdrantClient.query_points -> httpx DNS resolution for host 'qdrant'. RCA: services/qdrant/client.py line 46 uses `await config_service.get_setting('qdrant_host', 'qdrant')`. Because there is no qdrant_host row in the settings DB and no QDRANT_HOST env var, config_service falls through to the inline default 'qdrant' (a docker-compose service name), instead of using config_service.DEFAULT_SETTINGS['qdrant_host'] = '/app/backend/uploads/qdrant_local' which would trigger embedded mode. Mitigation: (a) preferred — drop the inline default: `host = str(await config_service.get_setting('qdrant_host'))` so DEFAULT_SETTINGS wins; or (b) write a one-time DB seed setting qdrant_host to the embedded path; or (c) export QDRANT_HOST=/app/backend/uploads/qdrant_local in backend/.env. After fix, /app/backend/uploads/qdrant_local will be created on first call (the code already calls Path(host).mkdir(parents=True, exist_ok=True))."
+}

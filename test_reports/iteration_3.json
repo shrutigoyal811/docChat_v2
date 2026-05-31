@@ -1,0 +1,33 @@
+{
+  "summary": "Backend regression for Qdrant-only retrieval migration. New comprehensive suite covers all 15 features in the review request (auth, ingest+shared-collection write, standalone-doc chat with citations+HIGH conf, admin universal access, editor-to-editor RBAC isolation, KB chat, hybrid scope, /api/admin/reindex/qdrant + post-reindex chat, confidence math, citation schema, SSE meta/token/done, GET /api/v2/documents web-filter, share-link guest chat, widget public SSE). Result: 21/21 PASS in /app/backend/tests/test_qdrant_migration.py. Prior suite /app/backend/tests/test_admin_universal_kb.py: 17 passed, 1 skipped (by design — no public GET /api/v2/sessions/{id}).",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_qdrant_migration.py",
+    "/app/backend/tests/test_admin_universal_kb.py",
+    "/app/test_reports/pytest/qdrant_migration.xml",
+    "/app/test_reports/pytest/admin_universal_kb.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "Reindex endpoint /api/admin/reindex/qdrant looks correct: scopes to status='ready' AND file_type!='web', re-derives assigned_editors from KB row, writes unified payload via services.qdrant.ingestion.add_chunks. Idempotent on re-run.",
+    "RBAC enforcement verified end-to-end at the payload-filter level: editor2 querying editor1's document_ids returns 200 with empty citations + LOW confidence (NOT a 403). Admin bypasses payload filter and sees the same chunks editor1 sees.",
+    "Confidence math is Qdrant-score-only as specified: clear match → HIGH (>=0.7), nonsense query → LOW.",
+    "Citation schema preserved: every citation in both SSE meta and non-stream responses carries filename, document_id, chunk_id, text (index optional but present in observed payloads).",
+    "Minor doc-suggestion: when guest chat is used (POST /api/v2/chat with guest_token in body), the API is undocumented in router prefixes — this is fine functionally but worth a docs/test_credentials.md note for future agents.",
+    "Optional: expose GET /api/v2/sessions/{id} to allow direct verification of scope_kb_ids persistence (carried over from iteration_2)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_qdrant_migration.py (new)"
+  ],
+  "success_rate": {"backend": "100% (21/21 new + 17/17 prior; 1 skipped by design)", "frontend": "n/a (skipped per request)"},
+  "test_credentials": "admin@docchat.com / Admin@123; editor@docchat.com / Editor@123; editor2@docchat.com / Editor@123 — all verified working. Matches /app/memory/test_credentials.md (editor2 not listed there — recommend adding).",
+  "seed_data_creation": "Per run: 1 editor-owned standalone doc (TEST_qdrant_arch_*.txt with a random run-tag string so de-dup hash differs each run); 1 editor-owned KB (TEST_KB_*) with 1 doc inside (TEST_kb_doc_*.txt); 1 admin TEST share-link over that KB; 1 admin TEST widget over that KB. Cleanup is not done automatically; previous TEST_* docs are reused on duplicate (409 handled gracefully). Admin can purge via DELETE /api/v2/kb/{id} and DELETE /api/v2/documents/{id}.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Two regression suites now live: /app/backend/tests/test_admin_universal_kb.py (RBAC + KB visibility + share-links + chat plumbing) and /app/backend/tests/test_qdrant_migration.py (Qdrant-only retrieval, confidence, citations, SSE, reindex, hybrid, widget). Run both with: pytest backend/tests/test_admin_universal_kb.py backend/tests/test_qdrant_migration.py -v. Important quirks discovered: (1) POST /api/v2/documents/ingest dedup is content-hash based — second run with identical bytes returns 409 with {detail:{existing_id,...}}; the new test helper handles this by GET-ing the existing doc. (2) Guest chat is NOT a separate endpoint — it's POST /api/v2/chat with guest_token in the JSON body (no Authorization header needed). (3) Widget public chat is at POST /api/widget/{widget_id}/chat (router prefix '/widget'), and the widget id field in the create response is 'widget_id', not 'id'. (4) Login response uses 'access_token' (the test helper falls back to 'token' too).",
+  "rca of the issue": "No issues found in the new code. Initial test-run failures (10/21) were all test-side: duplicate document hash from a previous run (409), guest chat endpoint discovery (was using wrong URL pattern), and widget id field name. All test-only fixes applied; production code untouched. Final verification: 21/21 pass on the new suite, 17/17 + 1 skip on the prior suite."
+}

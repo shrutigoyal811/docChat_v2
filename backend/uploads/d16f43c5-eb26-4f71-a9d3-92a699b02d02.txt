@@ -1,0 +1,9 @@
+DocChat Architecture Notes
+==========================
+
+DocChat uses Qdrant as the unified vector store.
+The system supports admin users with universal access.
+Editors can access only their own documents.
+The retrieval engine supports both KB chat and standalone documents.
+
+The shared collection is named docchat_shared.

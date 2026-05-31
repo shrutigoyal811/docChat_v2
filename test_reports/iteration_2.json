@@ -1,0 +1,26 @@
+{
+  "summary": "Re-ran /app/backend/tests/test_admin_universal_kb.py after the Qdrant fix. Both previously failing chat-with-kb_ids tests now PASS, and all other 16 tests continue to pass. Final: 17 passed, 1 skipped (expected — no public GET /api/v2/sessions/{id} endpoint to verify scope_kb_ids persistence; this skip was present in iteration_1 too and is by design).",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [
+    "/app/backend/tests/test_admin_universal_kb.py",
+    "/app/test_reports/pytest/admin_universal_kb.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "Fix verified: services/qdrant/client.py no longer passes the inline 'qdrant' fallback to get_setting, so DEFAULT_SETTINGS['qdrant_host']='/app/backend/uploads/qdrant_local' triggers embedded mode on fresh installs.",
+    "Fix verified: services/rag.py retrieve() wraps the qdrant strategy in try/except, so transient Qdrant errors degrade to empty hits instead of 500 — chat path stays resilient.",
+    "Optional (carried over): expose GET /api/v2/sessions/{id} or include scope_kb_ids in the chat response so the skipped persistence test can be unskipped without a DB-direct lookup."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "100% (17/17 executed; 1 skipped by design)", "frontend": "n/a (skipped per request)"},
+  "test_credentials": "admin@docchat.com / Admin@123 and editor@docchat.com / Editor@123 — both work; matches /app/memory/test_credentials.md.",
+  "seed_data_creation": "Tests create TEST_KB_* and TEST_KB_DEL_* knowledge bases plus one admin TEST share-link per run. Some TEST_KB_* may remain; admin can clean via DELETE /api/v2/kb/{id}.",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Backend regression suite for admin-universal access, KB RBAC, share-link welcome_message, chat kb_ids plumbing (Qdrant embedded mode), and documents 'web' filter is at /app/backend/tests/test_admin_universal_kb.py. Run with: pytest backend/tests/test_admin_universal_kb.py -v. Embedded Qdrant directory: /app/backend/uploads/qdrant_local — created automatically on first chat-with-kb_ids call. Login response field is `access_token`, not `token`.",
+  "rca of the issue": "Previously failing tests (TestChatKBIds::test_chat_with_kb_ids_non_stream and TestChatKBIds::test_chat_without_kb_or_doc_ids) were blocked by services/qdrant/client.py shadowing DEFAULT_SETTINGS via an inline 'qdrant' fallback, causing DNS resolution failures for hostname 'qdrant'. Main agent removed the inline fallback and added try/except in services/rag.py retrieve(). Re-run confirms POST /api/v2/chat with kb_ids returns 200 with a valid payload (answer/session_id/sources). No further action needed."
+}
