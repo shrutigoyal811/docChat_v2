@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import api from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,8 +23,10 @@ import {
 } from "@phosphor-icons/react";
 
 function CreateDialog({ open, onOpenChange, onCreated }) {
-    const [docs, setDocs] = useState([]);
-    const [selected, setSelected] = useState([]);
+    const navigate = useNavigate();
+    const [kbs, setKbs] = useState([]);
+    const [kbsLoading, setKbsLoading] = useState(true);
+    const [kbIds, setKbIds] = useState([]);
     const [mode, setMode] = useState("public");
     const [title, setTitle] = useState("");
     const [welcomeMessage, setWelcomeMessage] = useState("");
@@ -32,26 +35,30 @@ function CreateDialog({ open, onOpenChange, onCreated }) {
     const [singleUse, setSingleUse] = useState(false);
     const [domain, setDomain] = useState("");
     const [busy, setBusy] = useState(false);
-    const [kbIds, setKbIds] = useState([]);
     const [toolIds, setToolIds] = useState([]);
     const [systemPrompt, setSystemPrompt] = useState("");
 
     useEffect(() => {
         if (!open) return;
-        api.get("/v2/documents").then((r) => setDocs(r.data.filter((d) => d.status === "ready")));
-        setSelected([]); setMode("public"); setTitle(""); setWelcomeMessage(""); setPassword(""); setExpiresIn("24"); setSingleUse(false); setDomain("");
-        setKbIds([]); setToolIds([]); setSystemPrompt("");
+        setKbsLoading(true);
+        api.get("/v2/kb")
+            .then((r) => setKbs(r.data || []))
+            .catch(() => setKbs([]))
+            .finally(() => setKbsLoading(false));
+        setKbIds([]); setMode("public"); setTitle(""); setWelcomeMessage(""); setPassword(""); setExpiresIn("24"); setSingleUse(false); setDomain("");
+        setToolIds([]); setSystemPrompt("");
     }, [open]);
 
-    const toggle = (id) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+    const toggleKb = (id) => setKbIds((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
 
     const submit = async () => {
-        if (!selected.length && !kbIds.length) { toast.error("Select at least one document or knowledge base"); return; }
+        if (!kbIds.length) { toast.error("Please select at least one Knowledge Base."); return; }
         if (mode === "password" && !password) { toast.error("Password required"); return; }
         setBusy(true);
         try {
             const payload = {
-                document_ids: selected,
+                kb_ids: kbIds,
+                document_ids: [],
                 mode,
                 password: mode === "password" ? password : undefined,
                 expires_in_hours: mode === "expiring" ? parseInt(expiresIn, 10) : undefined,
@@ -60,7 +67,6 @@ function CreateDialog({ open, onOpenChange, onCreated }) {
                 title: title || undefined,
                 welcome_message: welcomeMessage.trim() || undefined,
             };
-            if (kbIds.length) payload.kb_ids = kbIds;
             if (toolIds.length) payload.mcp_tool_ids = toolIds;
             if (systemPrompt.trim()) payload.system_prompt = systemPrompt.trim();
             await api.post("/v2/share-links", payload);
@@ -79,7 +85,7 @@ function CreateDialog({ open, onOpenChange, onCreated }) {
             <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto" data-testid="create-share-dialog">
                 <DialogHeader>
                     <DialogTitle className="font-heading text-2xl">Create share link</DialogTitle>
-                    <DialogDescription>Tokenized access to an exact subset of documents. Revocable anytime.</DialogDescription>
+                    <DialogDescription>Tokenized, KB-scoped access. Revocable anytime.</DialogDescription>
                 </DialogHeader>
 
                 <div className="space-y-4">
@@ -99,29 +105,55 @@ function CreateDialog({ open, onOpenChange, onCreated }) {
                         />
                     </div>
 
-                    <div>
-                        <Label className="dc-overline">Documents</Label>
-                        <div className="mt-1 border border-border max-h-48 overflow-auto">
-                            {docs.length === 0 && <div className="p-3 text-xs text-muted-foreground">No ready documents available.</div>}
-                            {docs.map((d) => (
-                                <label
-                                    key={d.id}
-                                    className="flex items-center gap-3 px-3 py-2 border-b border-border last:border-b-0 hover:bg-secondary/50 cursor-pointer"
-                                    data-testid={`share-doc-${d.id}`}
+                    <div data-testid="share-kb-section">
+                        <Label className="dc-overline">Knowledge Bases <span className="text-red-500">*</span></Label>
+                        <div className="text-xs text-muted-foreground mt-0.5 mb-1.5">
+                            Guests can only query documents in the selected Knowledge Bases.
+                        </div>
+                        {kbsLoading && (
+                            <div className="border border-border p-3 text-xs text-muted-foreground">Loading KBs…</div>
+                        )}
+                        {!kbsLoading && kbs.length === 0 && (
+                            <div className="border border-dashed border-border p-5 text-center" data-testid="share-kb-empty">
+                                <div className="text-sm font-medium">No Knowledge Bases available.</div>
+                                <div className="text-xs text-muted-foreground mt-1">Create a Knowledge Base first.</div>
+                                <Button
+                                    className="mt-3"
+                                    size="sm"
+                                    onClick={() => { onOpenChange(false); navigate("/app/kb"); }}
+                                    data-testid="share-create-kb-button"
                                 >
-                                    <input
-                                        type="checkbox"
-                                        checked={selected.includes(d.id)}
-                                        onChange={() => toggle(d.id)}
-                                        className="w-4 h-4 accent-brand-primary"
-                                    />
-                                    <span className="text-sm truncate">{d.filename}</span>
-                                </label>
-                            ))}
-                        </div>
-                        <div className="text-[11px] text-muted-foreground mt-1 font-mono">
-                            {selected.length} selected
-                        </div>
+                                    <Plus size={14} /> Create Knowledge Base
+                                </Button>
+                            </div>
+                        )}
+                        {!kbsLoading && kbs.length > 0 && (
+                            <>
+                                <div className="border border-border max-h-48 overflow-auto">
+                                    {kbs.map((k) => (
+                                        <label
+                                            key={k.id}
+                                            className="flex items-center gap-3 px-3 py-2 border-b border-border last:border-b-0 hover:bg-secondary/50 cursor-pointer"
+                                            data-testid={`share-kb-${k.id}`}
+                                        >
+                                            <input
+                                                type="checkbox"
+                                                checked={kbIds.includes(k.id)}
+                                                onChange={() => toggleKb(k.id)}
+                                                className="w-4 h-4 accent-brand-primary"
+                                            />
+                                            <span className="text-sm truncate flex-1">{k.name}</span>
+                                            {k.type && (
+                                                <Badge variant="outline" className="text-[10px] font-mono">{k.type}</Badge>
+                                            )}
+                                        </label>
+                                    ))}
+                                </div>
+                                <div className="text-[11px] text-muted-foreground mt-1 font-mono">
+                                    {kbIds.length} selected
+                                </div>
+                            </>
+                        )}
                     </div>
 
                     <div>
@@ -171,10 +203,13 @@ function CreateDialog({ open, onOpenChange, onCreated }) {
                         <Switch checked={singleUse} onCheckedChange={setSingleUse} data-testid="share-single-use-switch" />
                     </div>
 
+                    {/* Advanced — MCP tools + System prompt (KB selector lives above as the
+                        primary required input). */}
                     <ShareScopeAddons
-                        kbIds={kbIds} setKbIds={setKbIds}
+                        kbIds={[]} setKbIds={() => {}}
                         toolIds={toolIds} setToolIds={setToolIds}
                         systemPrompt={systemPrompt} setSystemPrompt={setSystemPrompt}
+                        hideKbs={true}
                     />
                 </div>
 
@@ -417,7 +452,7 @@ const copy = async (t) => {
                             <div>Link</div>
                             <div>Creator</div>
                             <div>Mode</div>
-                            <div>Docs</div>
+                            <div>KBs</div>
                             <div>Opens</div>
                             <div>Status</div>
                             <div>Actions</div>
@@ -453,7 +488,9 @@ const copy = async (t) => {
                                     <div className="flex items-center gap-1.5 text-xs font-mono uppercase">
                                         <ModeIcon mode={l.mode} /> {l.mode}
                                     </div>
-                                    <div className="text-sm font-mono">{l.document_ids?.length || 0}</div>
+                                    <div className="text-sm font-mono" data-testid={`share-link-kbcount-${l.token}`} title={l.kb_ids?.length ? `${l.kb_ids.length} KB(s)` : `${l.document_ids?.length || 0} doc(s) (legacy)`}>
+                                        {l.kb_ids?.length || l.document_ids?.length || 0}
+                                    </div>
                                     <div className="text-sm font-mono">{l.opens || 0}</div>
                                     <div>
                                         {l.revoked && <Badge variant="destructive" className="text-[10px] font-mono">REVOKED</Badge>}

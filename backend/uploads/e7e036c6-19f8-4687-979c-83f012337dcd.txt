@@ -1,0 +1,2 @@
+ALM Workflow is an asset lifecycle management process. It includes onboarding, maintenance, depreciation tracking, and decommissioning. Benefits include cost savings, compliance, and operational efficiency.
+# uniq:2943614809f64bb1af8eb8c74249c57d

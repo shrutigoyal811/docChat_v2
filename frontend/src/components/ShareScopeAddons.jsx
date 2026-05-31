@@ -18,6 +18,7 @@ export default function ShareScopeAddons({
     toolIds, setToolIds,
     systemPrompt, setSystemPrompt,
     maxPromptLen = 2000,
+    hideKbs = false,
 }) {
     const [kbs, setKbs] = useState([]);
     const [tools, setTools] = useState([]);
@@ -38,10 +39,13 @@ export default function ShareScopeAddons({
 
     return (
         <div className="space-y-4" data-testid="share-scope-addons">
-            <details className="border border-border">
-                <summary className="px-3 py-2 text-sm font-medium cursor-pointer select-none">Advanced — KBs, MCP tools, system prompt</summary>
+            <details className="border border-border" open={hideKbs}>
+                <summary className="px-3 py-2 text-sm font-medium cursor-pointer select-none">
+                    {hideKbs ? "Advanced — MCP tools, system prompt" : "Advanced — KBs, MCP tools, system prompt"}
+                </summary>
                 <div className="p-3 space-y-4 border-t border-border">
-                    {/* KBs */}
+                    {!hideKbs && (
+                    /* KBs */
                     <div>
                         <Label className="dc-overline">Knowledge Bases (optional)</Label>
                         <div className="text-[11px] text-muted-foreground mb-1">All ready documents in the selected KBs are added to the answer scope.</div>
@@ -58,6 +62,7 @@ export default function ShareScopeAddons({
                         </div>
                         <div className="text-[11px] text-muted-foreground mt-1 font-mono">{(kbIds || []).length} selected</div>
                     </div>
+                    )}
 
                     {/* MCP Tools */}
                     <div>

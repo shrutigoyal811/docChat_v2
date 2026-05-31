@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from core.audit import log_event
 from core.config import is_enabled
-from core.db import documents, embed_widgets, widget_events, widget_sessions
+from core.db import documents, embed_widgets, messages, widget_events, widget_sessions
 from services import rag
 
 router = APIRouter(prefix="/widget", tags=["widget-public"])
@@ -56,6 +56,87 @@ function _showWelcome() {
   if (_welcomeShown) return;
   _welcomeShown = true;
   _appendMsg('assistant', WIDGET_CFG.welcome_message || 'Hi! How can I help you?');
+  _showKnowledgeScope();
+}
+
+function _showKnowledgeScope() {
+  try {
+    fetch(DC_API_BASE + '/widget/' + WIDGET_ID + '/scope', {credentials: 'omit'})
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){
+        if (!d) return;
+        var msgs = document.getElementById('dc-messages');
+        var wrap = document.createElement('div');
+        wrap.className = 'dc-msg dc-assistant dc-scope';
+        wrap.setAttribute('data-testid', 'dc-knowledge-scope');
+        var html = '';
+        if (d.kb_names && d.kb_names.length) {
+          html += '<div class="dc-scope-title">Available Knowledge</div><ul class="dc-scope-list">';
+          for (var i = 0; i < d.kb_names.length; i++) {
+            html += '<li>' + _escapeHtml(d.kb_names[i]) + '</li>';
+          }
+          html += '</ul>';
+        }
+        // Suggested questions (3-5 derived from KB name + description)
+        var qs = _suggestQuestions(d.kbs || []);
+        if (qs.length) {
+          html += '<div class="dc-scope-title">Try asking</div><div class="dc-scope-chips">';
+          for (var j = 0; j < qs.length; j++) {
+            html += '<button class="dc-chip" onclick="dcQuickAsk(' + JSON.stringify(qs[j]).replace(/"/g,'&quot;') + ')">'
+                  + _escapeHtml(qs[j]) + '</button>';
+          }
+          html += '</div>';
+        }
+        // Additional capabilities — MCP / web search
+        if ((d.mcp_tool_names && d.mcp_tool_names.length) || d.web_search_enabled) {
+          html += '<div class="dc-scope-title">Additional capabilities</div><ul class="dc-scope-list">';
+          if (d.web_search_enabled) html += '<li>Web Search: Enabled</li>';
+          if (d.mcp_tool_names && d.mcp_tool_names.length) {
+            for (var k = 0; k < d.mcp_tool_names.length; k++) {
+              html += '<li>' + _escapeHtml(d.mcp_tool_names[k]) + '</li>';
+            }
+          }
+          html += '</ul>';
+        }
+        if (!html) return;
+        var bubble = document.createElement('div');
+        bubble.className = 'dc-bubble dc-scope-bubble';
+        bubble.innerHTML = html;
+        wrap.appendChild(bubble);
+        msgs.appendChild(wrap);
+        msgs.scrollTop = msgs.scrollHeight;
+      })
+      .catch(function(){});
+  } catch(e) {}
+}
+
+function _suggestQuestions(kbs) {
+  var out = [];
+  for (var i = 0; i < kbs.length && out.length < 5; i++) {
+    var k = kbs[i] || {};
+    var name = (k.name || '').trim();
+    var desc = (k.description || '').trim();
+    if (name) {
+      if (desc && desc.length > 8) {
+        out.push('Summarize ' + name + ': ' + desc.split('.')[0].slice(0, 80));
+      } else {
+        out.push('What is ' + name + '?');
+      }
+    }
+  }
+  // Top up to 3 with generic prompts if we have at least one KB
+  if (kbs.length && out.length < 3) {
+    if (out.length < 3) out.push('What topics are covered?');
+    if (out.length < 3) out.push('Give me a quick overview.');
+  }
+  return out.slice(0, 5);
+}
+
+function dcQuickAsk(q) {
+  var inp = document.getElementById('dc-query');
+  if (!inp) return;
+  inp.value = q;
+  dcSend();
 }
 
 function _autoResize(el) {
@@ -611,6 +692,13 @@ body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
 .dc-typing span{{width:7px;height:7px;border-radius:50%;background:{muted};animation:dcBounce 1.2s infinite}}
 .dc-typing span:nth-child(2){{animation-delay:.2s}}
 .dc-typing span:nth-child(3){{animation-delay:.4s}}
+.dc-scope-bubble{{font-size:12px;line-height:1.5;width:100%}}
+.dc-scope-title{{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:{muted};margin:6px 0 4px}}
+.dc-scope-list{{margin:0 0 4px 14px;padding:0}}
+.dc-scope-list li{{font-size:12px;margin:1px 0;color:{text_c}}}
+.dc-scope-chips{{display:flex;flex-wrap:wrap;gap:5px;margin-top:3px}}
+.dc-chip{{font-size:11px;padding:5px 10px;border-radius:99px;background:{bg};border:1px solid {border_c};color:{text_c};cursor:pointer;line-height:1.2;text-align:left;font-family:inherit}}
+.dc-chip:hover{{background:{surface}}}
 @keyframes dcBounce{{0%,60%,100%{{transform:translateY(0)}}30%{{transform:translateY(-5px)}}}}
 pre{{background:{surface};padding:8px;border-radius:6px;overflow-x:auto;font-size:11px;margin:2px 0}}
 code{{background:{surface};padding:1px 4px;border-radius:3px;font-size:11px}}
@@ -722,6 +810,75 @@ async def serve_iframe(widget_id: str, request: Request):
     )
 
 
+@router.get("/{widget_id}/scope")
+async def widget_scope(widget_id: str, request: Request):
+    """Public, sanitised "Knowledge Scope" summary for the widget UI.
+
+    Returns:
+      - kb_names         : list of attached KB display names
+      - kb_descriptions  : list of {name, description} for suggested questions
+      - mcp_tool_names   : list of enabled MCP tool display names (NOT ids)
+      - web_search       : bool (true if a web/search tool is wired up)
+
+    The endpoint is intentionally information-only: no DB / collection ids,
+    no document ids, no internal metadata — safe to display to anonymous
+    visitors per the security rules.
+    """
+    _check_flag()
+    w = await embed_widgets.find_one(
+        {"widget_id": widget_id, "is_active": True},
+        {"_id": 0, "kb_ids": 1, "mcp_tool_ids": 1, "allowed_domains": 1},
+    )
+    if not w:
+        raise HTTPException(status_code=404, detail="Widget not found")
+
+    origin = request.headers.get("origin") or request.headers.get("referer")
+    if not _domain_allowed(w, origin):
+        raise HTTPException(status_code=403, detail="Domain not allowed")
+
+    kb_names: list[str] = []
+    kb_descriptions: list[dict] = []
+    if w.get("kb_ids"):
+        from core.db import knowledge_bases
+        rows = await knowledge_bases.find(
+            {"id": {"$in": list(w["kb_ids"])}},
+            {"_id": 0, "id": 1, "name": 1, "description": 1, "type": 1},
+        ).to_list(50)
+        # Preserve attach order from the widget for predictable UI.
+        id_to_row = {r["id"]: r for r in rows}
+        for kb_id in w["kb_ids"]:
+            r = id_to_row.get(kb_id)
+            if not r:
+                continue
+            kb_names.append(r.get("name") or "Untitled KB")
+            kb_descriptions.append({
+                "name": r.get("name") or "Untitled KB",
+                "description": r.get("description") or "",
+                "type": r.get("type"),
+            })
+
+    mcp_tool_names: list[str] = []
+    web_search = False
+    if w.get("mcp_tool_ids"):
+        from core.db import mcp_tools
+        tools = await mcp_tools.find(
+            {"id": {"$in": list(w["mcp_tool_ids"])}},
+            {"_id": 0, "id": 1, "name": 1},
+        ).to_list(50)
+        for t in tools:
+            nm = t.get("name") or t["id"]
+            mcp_tool_names.append(nm)
+            if "web" in nm.lower() or "search" in nm.lower():
+                web_search = True
+
+    return {
+        "kb_names": kb_names,
+        "kbs": kb_descriptions,
+        "mcp_tool_names": mcp_tool_names,
+        "web_search_enabled": web_search,
+    }
+
+
 class WidgetChatBody(BaseModel):
     query: str
     session_id: Optional[str] = None
@@ -813,18 +970,40 @@ async def widget_chat(widget_id: str, body: WidgetChatBody, request: Request):
     mcp_tool_ids = w.get("mcp_tool_ids") or []
     system_prompt = w.get("system_prompt")
 
-    # ── Conversation memory: load prior turns for this widget session so
-    # follow-up questions retain context (Issue 6).  We store both the
-    # user query and the assistant answer back into widget_sessions.messages
-    # at the end of the stream.
+    # ── Conversation memory (Mar 2026 parity with Share Links).
+    # We persist user + assistant turns to the SAME `messages` collection that
+    # share-link / authenticated chat uses, and load short-window history the
+    # SAME way (`messages.find({session_id}).sort(created_at,1)`).  This
+    # guarantees identical multi-turn behaviour across both surfaces.
+    user_msg_id = str(uuid.uuid4())
+    user_msg_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        await messages.insert_one({
+            "id": user_msg_id,
+            "session_id": session_id,
+            "role": "user",
+            "content": body.query,
+            "created_at": user_msg_iso,
+            "actor_id": "widget-visitor",
+            "widget_id": widget_id,
+            "visitor_id": visitor_id,
+        })
+    except Exception:
+        pass
+
     history: list[dict] = []
     try:
-        sess_doc = await widget_sessions.find_one(
-            {"id": session_id}, {"_id": 0, "messages": 1}
+        history_docs = (
+            await messages.find({"session_id": session_id}, {"_id": 0, "role": 1, "content": 1, "created_at": 1})
+            .sort("created_at", 1)
+            .to_list(20)
         )
-        for m in (sess_doc or {}).get("messages", [])[-12:]:
-            if m.get("role") in ("user", "assistant") and m.get("content"):
-                history.append({"role": m["role"], "content": m["content"]})
+        # Exclude the just-saved user message (mirrors chat.py:222).
+        history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in history_docs[:-1]
+            if m.get("role") in ("user", "assistant") and m.get("content")
+        ]
     except Exception:
         history = []
 
@@ -872,19 +1051,19 @@ async def widget_chat(widget_id: str, body: WidgetChatBody, request: Request):
             full_text.append(token)
             yield f"event: token\ndata: {json.dumps({'t': token})}\n\n"
 
-        # Persist Q+A on the session so follow-ups retain context.
+        # Persist assistant reply on the same `messages` collection so the
+        # next widget turn sees it as history (mirrors share-link flow).
         try:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            await widget_sessions.update_one(
-                {"id": session_id},
-                {"$push": {"messages": {
-                    "$each": [
-                        {"role": "user", "content": body.query, "ts": now_iso},
-                        {"role": "assistant", "content": "".join(full_text),
-                         "ts": now_iso, "confidence": confidence},
-                    ]
-                }}},
-            )
+            await messages.insert_one({
+                "id": str(uuid.uuid4()),
+                "session_id": session_id,
+                "role": "assistant",
+                "content": "".join(full_text),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "confidence": confidence,
+                "widget_id": widget_id,
+                "visitor_id": visitor_id,
+            })
         except Exception:
             pass
 

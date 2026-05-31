@@ -64,7 +64,8 @@ class DocumentOut(BaseModel):
     page_count: int = 0
     tags: List[str] = []
     category: str = DEFAULT_CATEGORY  # Stream 1
-    kb_id: Optional[str] = None       # Mar 2026 — KB association
+    kb_id: Optional[str] = None       # legacy/primary KB (back-compat)
+    kb_ids: List[str] = []            # Mar 2026 — multi-KB membership
     assigned_to: List[str] = []
     created_at: str
     indexed_at: Optional[str] = None
@@ -268,13 +269,21 @@ async def list_documents(
             })
         elif category in ALLOWED_CATEGORIES:
             and_clauses.append({"category": category})
-    # KB scope (Mar 2026): "none" = docs without a KB assignment; any other
-    # value matches that specific KB id.
+    # KB scope (Mar 2026): "none" = docs without any KB assignment; any other
+    # value matches that specific KB id in either the legacy single field or
+    # the new multi-KB array.
     if kb_id and kb_id != "all":
         if kb_id == "none":
-            and_clauses.append({"$or": [{"kb_id": None}, {"kb_id": {"$exists": False}}, {"kb_id": ""}]})
+            and_clauses.append({
+                "$and": [
+                    {"$or": [{"kb_id": None}, {"kb_id": {"$exists": False}}, {"kb_id": ""}]},
+                    {"$or": [{"kb_ids": {"$exists": False}}, {"kb_ids": []}, {"kb_ids": None}]},
+                ]
+            })
         else:
-            and_clauses.append({"kb_id": kb_id})
+            and_clauses.append({
+                "$or": [{"kb_id": kb_id}, {"kb_ids": kb_id}]
+            })
     else:
         # Default behaviour for the Documents page: hide KB-only "web" pages.
         # Only applied when no kb_id filter is requested.
@@ -300,10 +309,16 @@ async def list_documents(
 
     cursor = documents.find(query, {"_id": 0, "disk_path": 0}).sort("created_at", -1)
     docs = await cursor.to_list(500)
-    # Stream 1: backfill DEFAULT_CATEGORY in response for legacy docs
+    # Stream 1: backfill DEFAULT_CATEGORY in response for legacy docs.
+    # Mar 2026: backfill kb_ids[] from legacy kb_id so the frontend can rely
+    # on a single multi-KB-aware field.
     for d in docs:
         if not d.get("category"):
             d["category"] = DEFAULT_CATEGORY
+        if not d.get("kb_ids") and d.get("kb_id"):
+            d["kb_ids"] = [d["kb_id"]]
+        elif not d.get("kb_ids"):
+            d["kb_ids"] = []
     return docs
 
 
@@ -618,7 +633,10 @@ async def bulk_assign_documents(
 # ---------------------------------------------------------------------------
 class BulkKBAssignmentBody(BaseModel):
     document_ids: List[str]
-    kb_id: Optional[str] = None   # null/empty unassigns
+    kb_id: Optional[str] = None       # legacy: replaces primary kb_id
+    kb_ids: Optional[List[str]] = None  # multi-KB: full list to set
+    add_to_kbs: Optional[List[str]] = None     # additive
+    remove_from_kbs: Optional[List[str]] = None  # subtractive
 
 
 @router.post("/bulk-assign-kb")
@@ -627,68 +645,147 @@ async def bulk_assign_kb(
     request: Request,
     actor: dict = Depends(require_role(ROLE_EDITOR)),
 ):
-    """Move one or more documents into / out of a Knowledge Base.
+    """Assign one or more documents to one or more Knowledge Bases.
+
+    Documents support a many-to-many relationship with KBs (Mar 2026).
+
+      • Pass `kb_ids=[…]` to **replace** the doc's KB set with the given list.
+      • Pass `add_to_kbs=[…]` / `remove_from_kbs=[…]` for additive updates.
+      • Pass legacy `kb_id="…"` to add a single KB (kept for backward compat —
+        existing clients keep working).  `kb_id=""` / `null` clears all KBs
+        (legacy unassign behaviour).
+
+    The first KB in the resulting list is also written to the legacy `kb_id`
+    field so older queries / Qdrant filters keep functioning.
 
     Editors may only operate on documents they own; admins can move any doc.
-    Setting `kb_id=null` removes the association.
     """
     if not body.document_ids:
         raise HTTPException(status_code=400, detail="document_ids cannot be empty")
     if len(body.document_ids) > 500:
         raise HTTPException(status_code=400, detail="Too many documents (max 500)")
 
-    target_kb: Optional[str] = (body.kb_id or "").strip() or None
-    if target_kb:
+    # ── Build the target KB list per-document ────────────────────────────
+    # Possible modes:
+    #   1. replace     — body.kb_ids is not None  (may be [])
+    #   2. additive    — body.add_to_kbs/remove_from_kbs set
+    #   3. legacy add  — body.kb_id non-empty     (adds one KB; doesn't wipe)
+    #   4. legacy clear— body.kb_id == "" / None  (clears all KBs)
+    replace_kbs: Optional[list[str]] = None
+    add_kbs: list[str] = list(body.add_to_kbs or [])
+    remove_kbs: list[str] = list(body.remove_from_kbs or [])
+    legacy_single = (body.kb_id or "").strip()
+    if body.kb_ids is not None:
+        replace_kbs = list(dict.fromkeys(body.kb_ids))   # dedupe, preserve order
+    elif legacy_single:
+        # Legacy single-KB call → treat as additive (don't lose other KBs)
+        if legacy_single not in add_kbs:
+            add_kbs.append(legacy_single)
+    elif body.kb_id is not None and not legacy_single and not add_kbs and not remove_kbs:
+        # Explicit unassign-all (legacy clients pass kb_id="" or null)
+        replace_kbs = []
+
+    # Validate KBs the actor is allowed to point to.
+    kbs_to_check = list({*(replace_kbs or []), *add_kbs})
+    if kbs_to_check:
         from core.db import knowledge_bases
-        kb_doc = await knowledge_bases.find_one({"id": target_kb}, {"_id": 0, "id": 1, "owner_id": 1})
-        if not kb_doc:
-            raise HTTPException(status_code=404, detail="Knowledge base not found")
-        if actor["role"] not in ("admin", "owner") and kb_doc["owner_id"] != actor["id"]:
-            raise HTTPException(status_code=403, detail="Not your knowledge base")
+        rows = await knowledge_bases.find(
+            {"id": {"$in": kbs_to_check}}, {"_id": 0, "id": 1, "owner_id": 1}
+        ).to_list(500)
+        seen_ids = {r["id"] for r in rows}
+        missing = set(kbs_to_check) - seen_ids
+        if missing:
+            raise HTTPException(status_code=404, detail=f"Unknown KB(s): {sorted(missing)}")
+        if actor["role"] not in ("admin", "owner"):
+            forbidden = [r["id"] for r in rows if r["owner_id"] != actor["id"]]
+            if forbidden:
+                raise HTTPException(status_code=403, detail=f"Not your KB(s): {forbidden}")
 
     # Constrain to docs the actor is allowed to mutate.
     scope: dict = {"id": {"$in": body.document_ids}}
     if actor["role"] not in ("admin", "owner"):
         scope["owner_id"] = actor["id"]
 
-    result = await documents.update_many(scope, {"$set": {"kb_id": target_kb}})
+    # Compute & apply per-doc kb_ids (preserves existing values for additive ops).
+    affected_ids: list[str] = []
+    per_doc_kbs: dict[str, list[str]] = {}
+    async for d in documents.find(scope, {"_id": 0, "id": 1, "kb_id": 1, "kb_ids": 1}):
+        existing = list(d.get("kb_ids") or [])
+        if not existing and d.get("kb_id"):
+            existing = [d["kb_id"]]
+        if replace_kbs is not None:
+            new_list = list(replace_kbs)
+        else:
+            new_list = list(existing)
+            for k in add_kbs:
+                if k not in new_list:
+                    new_list.append(k)
+            for k in remove_kbs:
+                if k in new_list:
+                    new_list.remove(k)
+        per_doc_kbs[d["id"]] = new_list
+        affected_ids.append(d["id"])
 
-    # Sync kb_id on every Qdrant chunk of the affected documents so KB
-    # retrieval (which filters by kb_id) actually finds them.  Also re-sync
-    # assigned_editors from the destination KB so KB-level editor grants
-    # carry across into chunk access control.
+    modified = 0
+    for did, kb_list in per_doc_kbs.items():
+        primary = kb_list[0] if kb_list else None
+        r = await documents.update_one(
+            {"id": did},
+            {"$set": {"kb_ids": kb_list, "kb_id": primary}},
+        )
+        modified += r.modified_count
+    result_matched = len(affected_ids)
+    result_modified = modified
+
+    # Mimic prior return shape for legacy callers
+    class _R:
+        pass
+    result = _R()
+    result.matched_count = result_matched
+    result.modified_count = result_modified
+
+    # Sync kb_id/kb_ids on every Qdrant chunk of the affected documents so KB
+    # retrieval (which filters by kb_id / kb_ids) actually finds them.  Also
+    # re-sync assigned_editors from the destination KBs so KB-level editor
+    # grants carry across into chunk access control.
     try:
-        # Limit to the docs the actor actually mutated (respects scope).
-        affected_cursor = documents.find(scope, {"_id": 0, "id": 1, "assigned_to": 1})
-        affected_ids = []
-        async for d in affected_cursor:
-            affected_ids.append(d["id"])
         if affected_ids:
-            kb_editors: list[str] = []
-            if target_kb:
-                from core.db import knowledge_bases as _kbs2
-                kb_row = await _kbs2.find_one(
-                    {"id": target_kb}, {"_id": 0, "assigned_editors": 1}
-                )
-                kb_editors = list((kb_row or {}).get("assigned_editors") or [])
-            # Per-doc payload sync (merging per-doc assigned_to + kb_editors).
-            per_doc_assign = {}
-            async for d in documents.find(
+            # Build a merged assigned_editors per doc by unioning each
+            # destination KB's editor list with the doc's own assigned_to.
+            from core.db import knowledge_bases as _kbs2
+            kb_editor_map: dict[str, list[str]] = {}
+            for kb in await _kbs2.find(
+                {"id": {"$in": list({k for ks in per_doc_kbs.values() for k in ks})}},
+                {"_id": 0, "id": 1, "assigned_editors": 1},
+            ).to_list(500):
+                kb_editor_map[kb["id"]] = list(kb.get("assigned_editors") or [])
+
+            for d in await documents.find(
                 {"id": {"$in": affected_ids}},
                 {"_id": 0, "id": 1, "assigned_to": 1},
-            ):
-                merged = list(
-                    set((d.get("assigned_to") or [])) | set(kb_editors)
-                )
-                per_doc_assign[d["id"]] = merged
-            for did, merged in per_doc_assign.items():
+            ).to_list(500):
+                did = d["id"]
+                kb_list = per_doc_kbs.get(did, [])
+                primary = kb_list[0] if kb_list else None
+                kb_editors: set[str] = set()
+                for k in kb_list:
+                    kb_editors.update(kb_editor_map.get(k, []))
+                merged_editors = list(set(d.get("assigned_to") or []) | kb_editors)
                 await _qdrant_update_payload(
                     [did],
-                    {"kb_id": target_kb, "assigned_editors": merged},
+                    {
+                        "kb_id": primary,
+                        "kb_ids": kb_list,
+                        "assigned_editors": merged_editors,
+                    },
                 )
     except Exception:
         pass
 
+    # Pick a representative `kb_id` for the response (first KB or None).
+    sample_kbs = next(iter(per_doc_kbs.values()), [])
+    resp_kb_primary = sample_kbs[0] if sample_kbs else None
+    resp_all_kbs = sorted({k for ks in per_doc_kbs.values() for k in ks})
     await log_event(
         "document.bulk_assign_kb",
         actor_id=actor["id"], actor_role=actor["role"],
@@ -696,7 +793,8 @@ async def bulk_assign_kb(
         resource_id=",".join(body.document_ids[:5]) + ("…" if len(body.document_ids) > 5 else ""),
         ip=request.client.host if request.client else None,
         metadata={
-            "kb_id": target_kb, "document_count": len(body.document_ids),
+            "kb_id": resp_kb_primary, "kb_ids": resp_all_kbs,
+            "document_count": len(body.document_ids),
             "matched": result.matched_count, "modified": result.modified_count,
         },
     )
@@ -704,7 +802,8 @@ async def bulk_assign_kb(
         "ok": True,
         "matched": result.matched_count,
         "modified": result.modified_count,
-        "kb_id": target_kb,
+        "kb_id": resp_kb_primary,
+        "kb_ids": resp_all_kbs,
         "documents": body.document_ids,
     }
 

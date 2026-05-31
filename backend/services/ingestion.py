@@ -59,17 +59,24 @@ async def ingest_document(document_id: str, file_path: Path, filename: str, owne
         # the same access metadata as the MongoDB document row.
         doc_row = await documents.find_one(
             {"id": document_id},
-            {"_id": 0, "kb_id": 1, "assigned_to": 1, "tags": 1, "category": 1},
+            {"_id": 0, "kb_id": 1, "kb_ids": 1, "assigned_to": 1, "tags": 1, "category": 1},
         ) or {}
         kb_id = doc_row.get("kb_id")
+        kb_ids_list: list[str] = list(doc_row.get("kb_ids") or [])
+        if kb_id and kb_id not in kb_ids_list:
+            kb_ids_list.append(kb_id)
+        if kb_ids_list and not kb_id:
+            kb_id = kb_ids_list[0]
         assigned_to = doc_row.get("assigned_to")
         assigned_editors = [assigned_to] if isinstance(assigned_to, str) else (assigned_to or [])
-        # If document belongs to a KB, pull assigned_editors from the KB too
-        if kb_id:
-            kb = await knowledge_bases.find_one({"id": kb_id}, {"_id": 0, "assigned_editors": 1})
-            if kb and kb.get("assigned_editors"):
-                merged = set(assigned_editors) | set(kb.get("assigned_editors") or [])
-                assigned_editors = list(merged)
+        # If document belongs to any KB(s), pull assigned_editors from each
+        if kb_ids_list:
+            kb_rows = await knowledge_bases.find(
+                {"id": {"$in": kb_ids_list}}, {"_id": 0, "assigned_editors": 1}
+            ).to_list(500)
+            for kb in kb_rows:
+                if kb.get("assigned_editors"):
+                    assigned_editors = list(set(assigned_editors) | set(kb["assigned_editors"]))
 
         count = await add_chunks(
             doc_id=document_id,
@@ -77,6 +84,7 @@ async def ingest_document(document_id: str, file_path: Path, filename: str, owne
             filename=filename,
             chunks=chunks_payload,
             kb_id=kb_id,
+            kb_ids=kb_ids_list,
             source="document",
             created_by=owner_id,
             assigned_editors=assigned_editors,

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import api, { BACKEND_URL } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -392,6 +393,7 @@ function InstallTab({ widgetId, cfg }) {
 // ─── Widget Builder ───────────────────────────────────────────────────────────
 function WidgetBuilder({ initial, onSaved, onBack }) {
     const isEdit = !!initial;
+    const navigate = useNavigate();
     const [name, setName] = useState(initial?.name || "");
     const [cfg, setCfg] = useState(initial?.config || { ...DEFAULT_CFG });
     const [allowedDomains, setAllowedDomains] = useState((initial?.allowed_domains || []).join("\n"));
@@ -401,21 +403,31 @@ function WidgetBuilder({ initial, onSaved, onBack }) {
     const [systemPrompt, setSystemPrompt] = useState(initial?.system_prompt || "");
     const [rateHour, setRateHour] = useState(initial?.rate_limit_hour ?? 20);
     const [rateDay, setRateDay] = useState(initial?.rate_limit_day ?? 500);
-    const [docs, setDocs] = useState([]);
+    const [kbs, setKbs] = useState([]);
+    const [kbsLoading, setKbsLoading] = useState(true);
     const [busy, setBusy] = useState(false);
     const [tab, setTab] = useState("appearance");
 
     useEffect(() => {
-        api.get("/v2/documents").then((r) => setDocs(r.data.filter((d) => d.status === "ready")));
+        setKbsLoading(true);
+        api.get("/v2/kb")
+            .then((r) => setKbs(r.data || []))
+            .catch(() => setKbs([]))
+            .finally(() => setKbsLoading(false));
     }, []);
 
     const patchCfg = (key, val) => setCfg((c) => ({ ...c, [key]: val }));
 
-    const toggleDoc = (id) => setDocIds((ids) => ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]);
+    const toggleKb = (id) => setKbIds((ids) => ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]);
 
     const save = async () => {
         if (!name.trim()) { toast.error("Widget name is required"); return; }
-        if (!docIds.length && !kbIds.length) { toast.error("Select at least one document or KB"); return; }
+        // KB-first validation (Mar 2026).  Legacy widgets with only document_ids
+        // remain editable, but every NEW widget must select at least one KB.
+        if (!kbIds.length && !docIds.length) {
+            toast.error("Please select at least one Knowledge Base.");
+            return;
+        }
         setBusy(true);
         try {
             const domains = allowedDomains.split("\n").map((d) => d.trim()).filter(Boolean);
@@ -426,8 +438,8 @@ function WidgetBuilder({ initial, onSaved, onBack }) {
                 allowed_domains: domains,
                 rate_limit_hour: parseInt(rateHour, 10) || 0,
                 rate_limit_day: parseInt(rateDay, 10) || 0,
+                kb_ids: kbIds,
             };
-            if (kbIds.length || (initial && initial.kb_ids)) payload.kb_ids = kbIds;
             if (toolIds.length || (initial && initial.mcp_tool_ids)) payload.mcp_tool_ids = toolIds;
             if (systemPrompt.trim() || (initial && initial.system_prompt)) payload.system_prompt = systemPrompt.trim() || null;
             if (isEdit) {
@@ -456,7 +468,7 @@ function WidgetBuilder({ initial, onSaved, onBack }) {
                         <h1 className="font-heading font-bold text-lg">{isEdit ? "Edit widget" : "Create widget"}</h1>
                     </div>
                 </div>
-                <Button onClick={save} disabled={busy}>{busy ? "Saving…" : isEdit ? "Save changes" : "Create widget"}</Button>
+                <Button onClick={save} disabled={busy} data-testid="widget-save-button">{busy ? "Saving…" : isEdit ? "Save changes" : "Create widget"}</Button>
             </header>
 
             <div className="p-8">
@@ -471,41 +483,73 @@ function WidgetBuilder({ initial, onSaved, onBack }) {
                                 onChange={(e) => setName(e.target.value)}
                                 placeholder="My Support Widget"
                                 className="mt-1"
+                                data-testid="widget-name-input"
                             />
                         </div>
 
-                        {/* Document scope */}
-                        <div>
-                            <Label className="dc-overline">Document scope <span className="text-red-500">*</span></Label>
+                        {/* KB-first scope */}
+                        <div data-testid="widget-kb-section">
+                            <Label className="dc-overline">Knowledge Bases <span className="text-red-500">*</span></Label>
                             <div className="text-xs text-muted-foreground mt-0.5 mb-2">
-                                Widget can only answer from these documents. Changes take effect instantly.
+                                The widget will only answer from documents in these Knowledge Bases. Changes take effect instantly.
                             </div>
-                            <div className="border border-border max-h-48 overflow-auto">
-                                {docs.length === 0 && (
-                                    <div className="p-3 text-xs text-muted-foreground">No ready documents. Upload and process documents first.</div>
-                                )}
-                                {docs.map((d) => (
-                                    <label
-                                        key={d.id}
-                                        className="flex items-center gap-3 px-3 py-2 border-b border-border last:border-b-0 hover:bg-secondary/50 cursor-pointer"
+                            {kbsLoading && (
+                                <div className="border border-border p-3 text-xs text-muted-foreground">Loading KBs…</div>
+                            )}
+                            {!kbsLoading && kbs.length === 0 && (
+                                <div className="border border-dashed border-border p-6 text-center" data-testid="widget-kb-empty">
+                                    <div className="text-sm font-medium">No Knowledge Bases available.</div>
+                                    <div className="text-xs text-muted-foreground mt-1">Create a Knowledge Base first.</div>
+                                    <Button
+                                        className="mt-3"
+                                        size="sm"
+                                        onClick={() => navigate("/app/kb")}
+                                        data-testid="widget-create-kb-button"
                                     >
-                                        <input
-                                            type="checkbox"
-                                            checked={docIds.includes(d.id)}
-                                            onChange={() => toggleDoc(d.id)}
-                                            className="w-4 h-4 accent-brand-primary"
-                                        />
-                                        <span className="text-sm truncate">{d.filename}</span>
-                                    </label>
-                                ))}
-                            </div>
-                            <div className="text-[11px] text-muted-foreground mt-1 font-mono">{docIds.length} selected</div>
+                                        <Plus size={14} /> Create Knowledge Base
+                                    </Button>
+                                </div>
+                            )}
+                            {!kbsLoading && kbs.length > 0 && (
+                                <>
+                                    <div className="border border-border max-h-48 overflow-auto">
+                                        {kbs.map((k) => (
+                                            <label
+                                                key={k.id}
+                                                className="flex items-center gap-3 px-3 py-2 border-b border-border last:border-b-0 hover:bg-secondary/50 cursor-pointer"
+                                                data-testid={`widget-kb-${k.id}`}
+                                            >
+                                                <input
+                                                    type="checkbox"
+                                                    checked={kbIds.includes(k.id)}
+                                                    onChange={() => toggleKb(k.id)}
+                                                    className="w-4 h-4 accent-brand-primary"
+                                                />
+                                                <span className="text-sm truncate flex-1">{k.name}</span>
+                                                {k.type && (
+                                                    <Badge variant="outline" className="text-[10px] font-mono">{k.type}</Badge>
+                                                )}
+                                            </label>
+                                        ))}
+                                    </div>
+                                    <div className="text-[11px] text-muted-foreground mt-1 font-mono">{kbIds.length} selected</div>
+                                </>
+                            )}
+                            {/* Legacy direct-document selection — only shown when the
+                                widget was already saved with explicit document_ids
+                                (backward compatibility, no new UI). */}
+                            {isEdit && docIds.length > 0 && (
+                                <div className="text-[11px] text-muted-foreground mt-2 font-mono">
+                                    Legacy scope: {docIds.length} direct document(s) (preserved)
+                                </div>
+                            )}
                         </div>
 
                         <ShareScopeAddons
-                            kbIds={kbIds} setKbIds={setKbIds}
+                            kbIds={[]} setKbIds={() => {}}
                             toolIds={toolIds} setToolIds={setToolIds}
                             systemPrompt={systemPrompt} setSystemPrompt={setSystemPrompt}
+                            hideKbs={true}
                         />
 
                         {/* Tabs */}
@@ -724,13 +768,34 @@ function WidgetBuilder({ initial, onSaved, onBack }) {
     );
 }
 
+// ─── Install Quick-Action dialog (reuses InstallTab) ──────────────────────────
+function InstallDialog({ widget, open, onClose }) {
+    if (!widget) return null;
+    return (
+        <Dialog open={open} onOpenChange={onClose}>
+            <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto" data-testid="widget-install-dialog">
+                <DialogHeader>
+                    <DialogTitle className="font-heading text-xl">Install widget</DialogTitle>
+                    <DialogDescription className="font-mono text-xs">{widget.name}</DialogDescription>
+                </DialogHeader>
+                <InstallTab widgetId={widget.widget_id} cfg={widget.config || {}} />
+                <DialogFooter>
+                    <Button variant="outline" onClick={onClose} data-testid="widget-install-close">Close</Button>
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+    );
+}
+
 // ─── Widget list ──────────────────────────────────────────────────────────────
 export default function EmbedWidget() {
+    const navigate = useNavigate();
     const [widgets, setWidgets] = useState([]);
     const [loading, setLoading] = useState(true);
     const [view, setView] = useState("list"); // 'list' | 'create' | 'edit'
     const [editTarget, setEditTarget] = useState(null);
     const [analyticsWidget, setAnalyticsWidget] = useState(null);
+    const [installWidget, setInstallWidget] = useState(null);
     const [toggling, setToggling] = useState({});
 
     const load = useCallback(async () => {
@@ -829,19 +894,25 @@ export default function EmbedWidget() {
                 )}
 
                 {!loading && widgets.length > 0 && (
-                    <div className="border border-border">
-                        <div className="hidden md:grid grid-cols-[1fr_140px_120px_100px_80px_180px] gap-4 px-4 py-3 bg-secondary/50 border-b border-border text-xs font-mono uppercase tracking-wider text-muted-foreground">
+                    <div className="border border-border" data-testid="widget-list">
+                        <div className="hidden md:grid grid-cols-[1fr_140px_140px_100px_80px_260px] gap-4 px-4 py-3 bg-secondary/50 border-b border-border text-xs font-mono uppercase tracking-wider text-muted-foreground">
                             <div>Widget</div>
                             <div>Domains</div>
-                            <div>Documents</div>
+                            <div>Knowledge Bases</div>
                             <div>Rate/hr</div>
                             <div>Status</div>
                             <div>Actions</div>
                         </div>
-                        {widgets.map((w) => (
+                        {widgets.map((w) => {
+                            const kbCount = (w.kb_ids?.length) || 0;
+                            // Legacy widgets (pre-KB-first) — show their doc count as fallback
+                            const legacyDocCount = (!kbCount && w.document_ids?.length) || 0;
+                            const baseUrl = BACKEND_URL || window.location.origin;
+                            return (
                             <div
                                 key={w.widget_id}
-                                className="md:grid md:grid-cols-[1fr_140px_120px_100px_80px_180px] gap-4 px-4 py-3 border-b border-border last:border-b-0 items-center"
+                                className="md:grid md:grid-cols-[1fr_140px_140px_100px_80px_260px] gap-4 px-4 py-3 border-b border-border last:border-b-0 items-center"
+                                data-testid={`widget-row-${w.widget_id}`}
                             >
                                 <div className="min-w-0">
                                     <div className="font-medium truncate">{w.name}</div>
@@ -853,7 +924,13 @@ export default function EmbedWidget() {
                                         : <span className="text-muted-foreground">Any domain</span>
                                     }
                                 </div>
-                                <div className="text-sm font-mono">{w.document_ids?.length || 0} doc{w.document_ids?.length !== 1 ? "s" : ""}</div>
+                                <div className="text-sm font-mono" data-testid={`widget-kbcount-${w.widget_id}`}>
+                                    {kbCount > 0
+                                        ? <span>{kbCount} KB{kbCount !== 1 ? "s" : ""}</span>
+                                        : legacyDocCount > 0
+                                            ? <span title="Legacy direct-document scope">{legacyDocCount} doc{legacyDocCount !== 1 ? "s" : ""} (legacy)</span>
+                                            : <span className="text-muted-foreground">—</span>}
+                                </div>
                                 <div className="text-sm font-mono">{w.rate_limit_hour || "∞"}</div>
                                 <div>
                                     {w.is_active
@@ -867,14 +944,34 @@ export default function EmbedWidget() {
                                         variant="outline"
                                         onClick={() => { setEditTarget(w); setView("edit"); }}
                                         title="Edit"
+                                        data-testid={`widget-edit-${w.widget_id}`}
                                     >
                                         Edit
+                                    </Button>
+                                    <Button
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() => window.open(`${baseUrl}/api/widget/${w.widget_id}/iframe`, "_blank", "noopener")}
+                                        title="Preview widget in a new tab"
+                                        data-testid={`widget-preview-${w.widget_id}`}
+                                    >
+                                        <Eye size={14} className="mr-1" /> Preview
+                                    </Button>
+                                    <Button
+                                        size="sm"
+                                        variant="outline"
+                                        onClick={() => setInstallWidget(w)}
+                                        title="Install snippets"
+                                        data-testid={`widget-install-${w.widget_id}`}
+                                    >
+                                        <Code size={14} className="mr-1" /> Install
                                     </Button>
                                     <Button
                                         size="icon"
                                         variant="ghost"
                                         onClick={() => setAnalyticsWidget(w)}
                                         title="Analytics"
+                                        data-testid={`widget-analytics-${w.widget_id}`}
                                     >
                                         <ChartBar size={14} />
                                     </Button>
@@ -884,6 +981,7 @@ export default function EmbedWidget() {
                                         onClick={() => handleToggle(w)}
                                         disabled={toggling[w.widget_id]}
                                         title={w.is_active ? "Pause" : "Activate"}
+                                        data-testid={`widget-toggle-${w.widget_id}`}
                                     >
                                         {w.is_active ? <ToggleRight size={16} weight="fill" className="text-brand-primary" /> : <ToggleLeft size={16} />}
                                     </Button>
@@ -893,12 +991,14 @@ export default function EmbedWidget() {
                                         onClick={() => handleDelete(w)}
                                         title="Deactivate"
                                         className="text-destructive hover:text-destructive"
+                                        data-testid={`widget-delete-${w.widget_id}`}
                                     >
                                         <Trash size={14} />
                                     </Button>
                                 </div>
                             </div>
-                        ))}
+                            );
+                        })}
                     </div>
                 )}
             </div>
@@ -907,6 +1007,11 @@ export default function EmbedWidget() {
                 widget={analyticsWidget}
                 open={!!analyticsWidget}
                 onClose={() => setAnalyticsWidget(null)}
+            />
+            <InstallDialog
+                widget={installWidget}
+                open={!!installWidget}
+                onClose={() => setInstallWidget(null)}
             />
         </div>
     );

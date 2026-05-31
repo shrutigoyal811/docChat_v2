@@ -64,7 +64,15 @@ def _build_filter(
             ])
         )
     if kb_ids:
-        must.append(rest.FieldCondition(key="kb_id", match=rest.MatchAny(any=kb_ids)))
+        # Match either the legacy single `kb_id` payload OR the new multi-KB
+        # `kb_ids` array payload — supports docs assigned to multiple KBs
+        # without duplicating chunks/vectors.
+        must.append(
+            rest.Filter(should=[
+                rest.FieldCondition(key="kb_id", match=rest.MatchAny(any=kb_ids)),
+                rest.FieldCondition(key="kb_ids", match=rest.MatchAny(any=kb_ids)),
+            ])
+        )
     return rest.Filter(must=must) if must else None
 
 
